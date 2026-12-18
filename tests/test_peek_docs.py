@@ -93,14 +93,15 @@ class DevinTest(unittest.TestCase):
 class SkillTest(unittest.TestCase):
     def test_the_skill_names_the_tool_and_when_to_use_it(self):
         text = flat(SKILL)
-        self.assertIn("(`mcp__plugin_jam_jam__spawn`, `__list`, `__peek`, `__stop`, `__close`, `__whoami`)", text)
+        self.assertIn("(`mcp__plugin_jam_jam__spawn`, `__grant`, `__list`, `__peek`, `__stop`, `__close`, `__whoami`)", text)
         self.assertIn("`peek` shows where a session got to without interrupting it (not on Devin).", text)
         self.assertIn("Do not poll `list`, `ListAgents` or `peek`", text)
 
 
 class ManifestTest(unittest.TestCase):
-    def test_the_version_is_bumped_for_the_new_verb(self):
-        self.assertEqual(json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))["version"], "0.3.0")
+    def test_the_version_is_at_least_the_one_that_brought_the_new_verb(self):
+        version = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))["version"]
+        self.assertGreaterEqual(tuple(map(int, version.split("."))), (0, 3, 0))
 
 
 if __name__ == "__main__":

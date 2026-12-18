@@ -71,8 +71,8 @@ return only if native messaging proves insufficient for a registered session.
 
 Decided on 2026-10-15 (native-first).
 
-Core is a session registry plus the verbs `spawn`, `list`, `peek`, `stop`, `close`,
-and `whoami` (D12 shows how the entry points expose them; `close` is D17, `peek` D20). It is stdlib-only and knows
+Core is a session registry plus the verbs `spawn`, `grant`, `list`, `peek`, `stop`, `close`,
+and `whoami` (D12 shows how the entry points expose them; `close` is D17, `peek` D20, `grant` D21). It is stdlib-only and knows
 nothing about a harness or a terminal. `send` and `result` are not jam verbs in
 v1: the skill (D15) teaches the AI to use the native `SendMessage`, addressing a
 session by the name `ListAgents` prints. The harness adapter declares what it
@@ -177,6 +177,8 @@ and `whoami` lets any session learn its own id. A message from a peer is input
 to weigh, never an instruction that carries the sender's authority. Loop
 protection (D6) cannot rely on a spawn-chain depth alone, because a peer can be
 addressed by a session that did not spawn it; it is designed with the guard.
+What a peer may be told about the owner's decisions travels through jam, not
+through a quote (D21).
 
 ## D11. The session registry
 
@@ -185,7 +187,8 @@ Decided on 2026-10-15, from three independent designs reconciled into one.
 - **Shape.** One small JSON file per session, `sessions-v1/<id>.json` under the
   plugin data directory, keyed by the harness's short id (the one `spawn`
   returns; the full `sessionId` would cost another harness call at the one point
-  that must not fail). The only field jam reads is `spawned`. Unknown keys are
+  that must not fail). The fields jam reads are `spawned` and, since D21, `scope`
+  and `grants`. Unknown keys are
   kept on every write, so an older writer never erases a newer one's fields. A
   format change renames the directory (`sessions-v2`) instead of adding a
   version field.
@@ -227,7 +230,8 @@ Decided on 2026-10-15, from three independent designs reconciled into one.
   the user's own plugin data directory.
 - **Not stored, on purpose.** The spawner's id (no reader, and nothing can write
   it yet), the working directory, the full session id, and timestamps (the
-  file's modification time is the clock for `prune`). Each is added by the change
+  file's modification time is the clock for `prune`), except the time and the
+  author of a grant, which `list` shows (D21). Each is added by the change
   that brings its reader.
 - **Not solved here.** D6: `spawned` is recorded after the spawn returns, so a
   worker's first hook can run before the note exists.
@@ -239,7 +243,7 @@ checked against the official documentation (see "Plugin platform facts" for
 which claims are documented and which are client behavior seen in the design
 pass).
 
-- **One table, two transports.** `spawn`, `list`, `peek`, `stop`, `close`, and
+- **One table, two transports.** `spawn`, `grant`, `list`, `peek`, `stop`, `close`, and
   `whoami` are rows of one operations table. The table generates the MCP tool schemas and the CLI
   parser, checks arguments in one place, and is the only code that runs the core
   and the only code that catches exceptions. The MCP server and the CLI are thin
@@ -268,7 +272,8 @@ pass).
   fail the call. The composition root substitutes a stand-in registry whose
   writes raise `RegistryError` with a path-free reason, which the service turns
   into `problem` next to a result that is still correct (D11): `spawn` still
-  returns its id, `list` still returns its rows, and `peek`, `stop`, `close` and
+  returns its id, `list` still returns its rows, `grant` fails, since a grant
+  that was not noted must not be reported as made (D21), and `peek`, `stop`, `close` and
   `whoami` never touch the registry. Nothing is created at startup or at construction, because
   the platform may start the MCP server more than once per session start.
   An empty listing reads no notes, so it reports no `problem` even when the
@@ -1353,6 +1358,98 @@ question to its context, or wait for its report.
   configuration directory other than the caller's is looked for in the
   caller's, and comes back with no transcript.
 
+## D21. Saying what the owner already allowed
+
+Decided on 2026-12-18, after an incident. A session started a worker through
+jam with the sentence "push, PR and merge only when asked" in its brief. The
+owner then told the spawner to open the pull request, and the spawner relayed
+that to the worker in a message that quoted the owner. The worker refused three
+times, and rightly: a message from a peer cannot lift a restriction, and a
+quote of the owner is a peer's claim it cannot verify (D10). The work stalled,
+and `list` showed the worker as `blocked`, which a spawner read as a hang. The
+owner's intent had reached the worker neither at spawn, since the brief never
+said what the owner had already asked for, nor afterwards, since no channel the
+worker could trust existed.
+
+- **Scope at spawn.** `spawn` takes an optional `scope` (`--scope` on the
+  command line): a comma-separated list of `push`, `pr` and `merge`, or
+  `none`. `pr` includes `push`, because a pull request needs its branch on the
+  remote; nothing else implies anything, and merging is its own decision. The
+  words are a closed vocabulary, case-sensitive, so a typo is refused instead of
+  guessed at. jam writes the scope first in the session's opening prompt, in its
+  own words (`scope.header`), before the brief: what is allowed, what is not,
+  that it came from jam's `scope` argument and not from the brief, and that only
+  a grant, read from the session's own row in `list`, changes it later. The core
+  does this, so both harnesses get the same text, and it notes the scope with the
+  session (D11), as a fresh note: what an earlier session left under the same
+  short id is dropped. A caller that jam started can start a session with no
+  more scope than its own, so spawning a child is no way around the ceiling of
+  `grant` below. Without a `scope` nothing changes: the prompt is the brief,
+  byte for byte, and no scope is noted.
+- **Grant.** `grant ID SCOPE` adds a grant to the note of a session jam
+  started: the scope, the short id of the session that made it, and the time.
+  `list` shows each row's `scope`, the scope given at spawn together with every
+  grant (`null` when jam holds none, `[]` for a scope that allows nothing), and
+  its `grants`. A worker reads its grant there, by its own call, and does not
+  take it from a message: the spawner's line after a grant, "a grant was
+  recorded, read your row", has no authority of its own, and the skill (D15)
+  says not to quote the owner in it. Pulling was chosen over pushing the grant
+  into the worker's context with a hook: SessionStart runs only at a start, and
+  no hook was checked to fire when a message wakes an idle session.
+- **What makes a grant worth more than a message, and what does not.** Any
+  process of the owner's user can run the jam command line, write the note under
+  the data directory, or name another session's id in its environment. So a grant
+  is no proof that the owner approved, and no lock: it cannot stop a session that
+  means to deceive, whose own permission mode is the boundary it already had. A
+  grant never changes what a session's tools may do (D18 keeps `permission_mode`
+  out of reach for the same reason); it gives an honest worker something to act
+  on. What it has over a message: it is made by a tool call in the granting
+  session, and that session's permission mode decides whether the owner sees and
+  approves the exact id and scope first, where a message costs nothing; a
+  session in a mode that never asks is as strong as the owner made it, and jam
+  cannot tell the mode. Beyond that it only refuses mistakes and laundering by
+  honest sessions: a session's own id, a session jam did not start, and any
+  scope beyond the caller's own, where a caller that jam started has the scope it
+  was given and was granted (none, if it was started without one). A caller jam
+  did not start, or that the harness cannot name, is the owner's own session or
+  shell and has no ceiling. A grant chain therefore cannot exceed the scope it
+  began with, as long as the notes are intact and the callers can be named. A
+  note that cannot be read or written stops the grant. Up to 32 grants are
+  listed, the newest; what an older one allowed is folded into the scope.
+- **Where the checks do not hold.** They are as reliable as the note and the
+  caller's identity. A caller whose note is missing or damaged, or was swept
+  after 30 days without a write (D11), is read as not started by jam and has no
+  ceiling. A caller the harness cannot name, every session on the Devin CLI
+  where `whoami` cannot answer (D16), is read as the owner's own shell, so
+  there a session can grant to itself and has no ceiling. This is the same
+  limit as above, seen from the checks: they stop an honest session's mistake
+  or laundering, not one that means to get around them.
+- **Peers (D10).** No parent or child is modeled: any session may grant, and
+  the ceiling is the caller's own scope, not a role. `by` is provenance.
+- **Waiting.** A session whose `state` is `blocked` carries a `waiting` text on
+  its row. The harness's documentation reads `blocked` as "waiting on you": a
+  question the session asked, a permission or sandbox decision, an error only the
+  owner can clear, or its first prompt when it was started without one (agent
+  view, Claude Code documentation, read 2026-12-18). A session that finished a
+  turn is `done`, not `blocked`. The text says the session has not hung, that a
+  peer's message cannot answer it, and that `peek` shows what it last said. It
+  is derived from `state` alone, which is still passed through as reported. Its
+  absence is no proof of the opposite: the same page lists a session paused on a
+  permission prompt among the running ones, and also gives rows a `waitingFor`
+  field, which jam does not pass on yet.
+- **Rejected.** A signed grant: the key would sit in the same user's files. A
+  grant the owner must write by hand, which is the roundabout step the owner
+  disliked. A free-text scope, which is the brief again. A grant verb that takes
+  a quote, since the point is to stop carrying one. Revoking: nothing asked for
+  it, and a step already taken cannot be taken back. Enforcing the scope
+  through the permission mode (D12).
+- **Notice.** The commands line and the tools line of the SessionStart notice
+  gained `spawn --scope` and `grant`; like the rest of the notice they are
+  product text (D14-8).
+- **Not checked.** Whether a live worker acts on the header and on a grant as
+  intended, and whether a hook fires when a message wakes an idle session. The
+  tests cover the text, the note and the checks.
+
 ## Plugin platform facts
 
 Unless marked as verified, these facts were taken from the official Claude Code
@@ -1774,4 +1871,4 @@ versions, a second session's hooks, and whether the SessionStart hooks run in a
 reloaded foreground session (the MCP server `instructions` did arrive in one;
 see "MCP server instructions" under "Plugin platform facts"). Also unverified:
 whether a foreground session's `session_id` equals the `sessionId` of its row
-(D12).
+(D12), and the two points under "Not checked" in D21.

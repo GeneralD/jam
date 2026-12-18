@@ -10,14 +10,16 @@ next to the result and never stops the spawn.
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Mapping, Sequence
+import time
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, Protocol
 
 from .errors import DiscardRequired, HarnessError, InvalidRequest, RegistryError
+from . import scope as scopes
 from .naming import prefixed, project_label
-from .registry import Record, Registry, spawned_marked
+from .registry import Record, Registry, grant_added, spawn_noted
 from .session import NO_DISCARD, NO_OPTIONS, Identity, Peeked, Session, SpawnOptions, Spawned, is_discard_value
 from .turn_bounds import DEFAULT_TURNS, bounded_peek
 
@@ -70,6 +72,15 @@ class SpawnResult:
 
 
 @dataclass(frozen=True)
+class Granted:
+    """What `grant` reports: the session, what this grant added, and everything the session is allowed now."""
+
+    id: str
+    scope: tuple[str, ...]
+    allowed: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class Listed:
     session: Session
     record: Record | None  # None means "unknown", not "not spawned by jam"
@@ -90,6 +101,8 @@ def joined(sessions: Sequence[Session], records: Mapping[str, Record | None]) ->
 # the session is stopped, and whether it is still listed is for `list` to say.
 STOPPED_NOT_REMOVED: Final = "the session was stopped, but removing it failed: "
 OWN_SESSION: Final = "refusing to close the caller's own session (as whoami names it); only its owner may end it that way"
+OWN_GRANT: Final = "refusing to grant to the caller's own session (as whoami names it): a session cannot widen what it may do"
+NOT_STARTED_BY_JAM: Final = "jam has no note that it started this session, so there is no scope to widen; a grant is only for a session that jam started"
 
 
 def _after_stop(exc: HarnessError) -> HarnessError:
@@ -104,10 +117,11 @@ def failure_reason(exc: Exception) -> str:
 
 
 class Jam:
-    def __init__(self, harness: Harness, registry: Registry, tickets: TicketWriter = NO_TICKETS):
+    def __init__(self, harness: Harness, registry: Registry, tickets: TicketWriter = NO_TICKETS, clock: Callable[[], float] = time.time):
         self._harness = harness
         self._registry = registry
         self._tickets = tickets
+        self._clock = clock
 
     def spawn(
         self,
@@ -116,8 +130,16 @@ class Jam:
         name: str | None = None,
         permission_mode: str | None = None,
         options: SpawnOptions = NO_OPTIONS,
+        scope: tuple[str, ...] | None = None,
+        caller: Identity | None = None,
     ) -> SpawnResult:
         """Write the spawn ticket, start a session, then note that jam started it.
+
+        A `scope` (D21) is what the spawner says the owner already allowed. jam
+        writes it first in the opening prompt, in its own words, and notes it with
+        the session; without one the brief goes as it is and no scope is noted. A caller
+        that jam started can start a session with no more scope than its own (the ceiling of
+        `grant`), so a scope cannot be widened by spawning a child.
 
         A harness that names sessions gets the name with the project in front (D19).
         The ticket exists before the harness runs, so the session's first start can
@@ -128,13 +150,16 @@ class Jam:
         """
         if self._harness.names_sessions:
             name = prefixed(name, project_label(cwd))
+        prompt = _scoped(prompt, scope)
+        if scope is not None and caller is not None:
+            self._within(scope, _row_of(caller, self._harness.list(include_exited=True)), "start a session with scope")
         ticket, ticket_error = self._issued(cwd)
         try:
             spawned = self._harness.spawn(cwd, prompt, name, permission_mode, options)
         except BaseException:
             self._withdrawn(ticket)
             raise
-        return SpawnResult(spawned, _joined_problems(_ticket_problem(ticket_error, spawned.id), self._recorded(spawned.id)))
+        return SpawnResult(spawned, _joined_problems(_ticket_problem(ticket_error, spawned.id), self._recorded(spawned.id, scope)))
 
     def list(self, include_exited: bool = False, cwd: str | None = None) -> Listing:
         """Harness rows with jam's notes. A note is keyed by the short id, so a foreground row, which has none, is not looked up (#47)."""
@@ -148,6 +173,40 @@ class Jam:
     def peek(self, session_id: str, count: int = DEFAULT_TURNS) -> Peeked:
         """The session's last `count` turns as the harness read them, bounded here so that every adapter returns the same at most (D20). No note is read."""
         return bounded_peek(self._harness.peek(session_id, count))
+
+    def grant(self, session_id: str, scope: tuple[str, ...], caller: Identity | None = None) -> Granted:
+        """Widen the scope of a session that jam started, and note who did it and when (D21).
+
+        The session must be listed and noted as started by jam, and it is never the
+        caller's own. A caller that jam started itself can grant no more than its own
+        scope; a caller that jam did not start, or that the harness cannot name, has no
+        ceiling, because it is the owner's own session or shell. Nothing is written
+        unless every check passed, and a note that cannot be read or written raises,
+        so that a grant that was not made is never reported as made.
+        """
+        scope = scopes.combined(scope)
+        rows = self._harness.list(include_exited=True)
+        target = next((row for row in rows if row.id == session_id), None)
+        if target is None:
+            raise InvalidRequest(f"no session with id {session_id}")
+        own = None if caller is None else _row_of(caller, rows)
+        if caller is not None and (caller.id == session_id or own is target):
+            raise InvalidRequest(OWN_GRANT)
+        record = self._registry.record(session_id)
+        if record is None or not record.spawned:
+            raise InvalidRequest(NOT_STARTED_BY_JAM)
+        self._within(scope, own)
+        self._registry.update(session_id, grant_added(scope, None if caller is None else (caller.id or (own.id if own else None)), int(self._clock())))
+        return Granted(session_id, scope, (self._registry.record(session_id) or record).allowed or ())
+
+    def _within(self, scope: tuple[str, ...], caller_row: Session | None, action: str = "grant") -> None:
+        """Refuse a grant beyond the caller's own scope, when jam started the caller. A caller with no row of its own, or with no note that jam started it, has no ceiling."""
+        record = None if caller_row is None or caller_row.id is None else self._registry.record(caller_row.id)
+        ceiling = None if record is None or not record.spawned else record.allowed or ()
+        if ceiling is None or scopes.covers(ceiling, scope):
+            return
+        missing = ", ".join(word for word in scope if word not in ceiling)
+        raise InvalidRequest(f"cannot {action} {missing}: it is outside what this session was allowed; ask your owner")
 
     def stop(self, session_id: str) -> Session | None:
         # A stopped session stays in the full listing, so its note stays true.
@@ -201,9 +260,9 @@ class Jam:
         with contextlib.suppress(Exception):  # noqa: BLE001 - the harness error is raised instead
             self._tickets.withdraw(ticket)
 
-    def _recorded(self, session_id: str) -> str | None:
+    def _recorded(self, session_id: str, scope: tuple[str, ...] | None = None) -> str | None:
         try:
-            self._registry.update(session_id, spawned_marked)
+            self._registry.update(session_id, spawn_noted(scope))
         except Exception as exc:  # noqa: BLE001
             # Deliberately broad, and only here: the worker already exists and the
             # return value is the only way its id reaches the caller. A bug in the
@@ -211,6 +270,23 @@ class Jam:
             # the caller would then respawn. The exception type is kept in the text.
             return f"could not record {session_id}: {failure_reason(exc)}"
         return None
+
+
+def _scoped(prompt: str, scope: tuple[str, ...] | None) -> str:
+    """The prompt with jam's scope text in front of the brief, or the brief as it is when there is no scope.
+
+    An empty brief stays empty to the harness's check, which the header would hide.
+    """
+    if scope is None:
+        return prompt
+    if isinstance(prompt, str) and not prompt.strip():
+        raise InvalidRequest("prompt must not be empty")
+    return f"{scopes.header(scope)}\n\n{prompt}" if isinstance(prompt, str) else prompt
+
+
+def _row_of(caller: Identity, rows: Sequence[Session]) -> Session | None:
+    """The row of the calling session: by its short id, or, when that is unknown (after /clear), by its full id. None when the listing does not hold it."""
+    return next((row for row in rows if row.id is not None and (row.id == caller.id if caller.id is not None else row.session_id == caller.session_id)), None)
 
 
 def _ticket_problem(error: Exception | None, session_id: str) -> str | None:

@@ -53,6 +53,10 @@ messaged through the native `SendMessage` — and the Devin CLI, whose persisted
   other and may message its ancestors. Do not model parent and child roles in
   the registry or the protocol, and treat peer messages as input, not orders.
   Reason: see D10 in `docs/decisions.md`.
+- **Intent is communicated, not enforced.** A spawn `scope` and a `grant` tell a
+  session what the owner already allowed; they never change what its tools may
+  do, and no text or code may present them as access control. Reason: any
+  process of the owner's user can write or forge them (D21).
 - **Public repo hygiene.** Never write employer, client, or private repository
   names, usernames, or absolute home paths into any file. Use generic examples.
 

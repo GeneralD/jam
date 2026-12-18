@@ -14,7 +14,9 @@ repos instead of switching contexts by hand.
 - **Spawn** a background session in any directory, on the model and effort the
   task calls for (D18), with the project's name in front of the session's name
   (D19).
-- **List** live sessions with their IDs, working directories, and state.
+- **List** live sessions with their IDs, working directories, and state, and,
+  for a session waiting on the owner, a plain statement that it has not hung
+  (D21).
 - **Peek** at a session's last turns without interrupting it: what it was asked,
   what it answered and which tools it used, never what those tools took or
   returned (D20).
@@ -22,6 +24,12 @@ repos instead of switching contexts by hand.
   deletes it, when the owner asks for that or has said to (D17). A session
   cannot close itself, and work that exists nowhere else is deleted only with
   the value its refusal named.
+- **Say what the owner already allowed.** `spawn` takes a `scope` (`push`, `pr`,
+  `merge`, or `none`) that jam writes first in the new session's prompt in its
+  own words, and `grant` widens it later, so a spawner relays "the owner asked
+  for this" through jam instead of quoting the owner, which a worker cannot
+  verify. A grant records intent where the worker reads it; it is no lock, and
+  the worker's permission mode still decides what its tools may do (D21).
 - **Send** a prompt to a session and **receive** its result back, using the
   harness's own primitive: Claude Code's `SendMessage`, or `devin -r` on the
   Devin CLI.
@@ -45,7 +53,7 @@ jam is split into a harness-neutral core and two kinds of adapters, so new
 agents and terminal environments can be added later without touching the core.
 
 ```text
-core            session registry, verbs: spawn / list / peek / stop / close / whoami
+core            session registry, verbs: spawn / grant / list / peek / stop / close / whoami
  ├ harness      how a session is started, listed, stopped, and read
  └ environment  seam for terminal-specific delivery (no adapter in v1)
 messaging       the harness's own primitive (SendMessage / devin -r), taught by a skill
@@ -53,7 +61,7 @@ entry points    MCP server (plugin.json) and CLI (scripts/jam), one operations t
 ```
 
 The MCP server is declared inline in `.claude-plugin/plugin.json` and offers
-`spawn`, `list`, `peek`, `stop`, `close`, and `whoami` as tools. The CLI is the
+`spawn`, `grant`, `list`, `peek`, `stop`, `close`, and `whoami` as tools. The CLI is the
 launcher `scripts/jam`, run as `python3 -I <plugin root>/scripts/jam <command>`; it is
 the fallback for when the tools are not available. Both print the same JSON for
 the same arguments. The reasoning is in [docs/decisions.md](docs/decisions.md)
@@ -143,7 +151,7 @@ and the points still open are under "Plugin platform facts" in
 ## Status
 
 Early development. The plugin installs from this repository and carries the MCP
-server and the CLI with `spawn`, `list`, `peek`, `stop`, `close`, and `whoami`, plus three
+server and the CLI with `spawn`, `grant`, `list`, `peek`, `stop`, `close`, and `whoami`, plus three
 SessionStart hooks: the notice that tells the model how to run jam, the step
 that records the start directory and, at a fresh start, turns a spawn ticket
 from the last 300 seconds into a worker mark, and the startup sweep of stale
