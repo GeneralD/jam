@@ -145,7 +145,7 @@ REJECTED = [
 
 class RegistryPinTest(unittest.TestCase):
     def test_the_table_names_exactly_the_verbs(self):
-        self.assertEqual([op.name for op in operations.OPERATIONS], ["spawn", "list", "peek", "stop", "close", "whoami"])
+        self.assertEqual([op.name for op in operations.OPERATIONS], ["spawn", "grant", "list", "peek", "stop", "close", "whoami"])
 
     def test_lookup_returns_the_table_entry(self):
         for op in operations.OPERATIONS:
@@ -154,7 +154,8 @@ class RegistryPinTest(unittest.TestCase):
 
     def test_every_schema_is_closed_and_names_the_right_keys(self):
         expected = {
-            "spawn": ({"cwd", "prompt", "name", "model", "effort", "subagent_model"}, {"cwd", "prompt"}),
+            "spawn": ({"cwd", "prompt", "name", "model", "effort", "subagent_model", "scope"}, {"cwd", "prompt"}),
+            "grant": ({"id", "scope"}, {"id", "scope"}),
             "list": ({"include_exited", "cwd"}, set()),
             "peek": ({"id", "turns"}, {"id"}),
             "stop": ({"id"}, {"id"}),
@@ -174,7 +175,7 @@ class RegistryPinTest(unittest.TestCase):
     def test_property_types(self):
         spawn = operations.input_schema(operations.lookup("spawn"))["properties"]
         listing = operations.input_schema(operations.lookup("list"))["properties"]
-        self.assertEqual([spawn[key]["type"] for key in ("cwd", "prompt", "name", "model", "effort", "subagent_model")], ["string"] * 6)
+        self.assertEqual([spawn[key]["type"] for key in ("cwd", "prompt", "name", "model", "effort", "subagent_model", "scope")], ["string"] * 7)
         self.assertEqual(listing["include_exited"]["type"], "boolean")
         self.assertEqual(listing["cwd"]["type"], "string")
 
@@ -359,7 +360,7 @@ class ListOperationTest(unittest.TestCase):
         busy = session("aaaa1111", status="busy", pid=4242, started_at=1700000000000)
         outcome = run_operation("list", {}, harness=FakeHarness([busy, session("bbbb2222")]))
         first, second = payload(outcome)["sessions"]
-        self.assertEqual(list(first), ["id", "session_id", "name", "cwd", "kind", "state", "status", "spawned"])
+        self.assertEqual(list(first), ["id", "session_id", "name", "cwd", "kind", "state", "status", "waiting", "spawned", "scope", "grants"])
         self.assertEqual((first["status"], second["status"]), ("busy", None))
         self.assertEqual((first["session_id"], first["cwd"], first["kind"], first["state"]), ("aaaa1111-full", "/work/x", "background", "done"))
 

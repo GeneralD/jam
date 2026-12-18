@@ -14,7 +14,8 @@ from dataclasses import dataclass
 from typing import Any, Final, Optional
 
 from .errors import DiscardRequired, HarnessError, InvalidRequest, RegistryError, UnparseableOutput, WorkspaceNotTrusted
-from .service import Listed, Listing, SpawnResult
+from .service import Granted, Listed, Listing, SpawnResult
+from .registry import Grant
 from .session import Identity, Peeked, Session, Turn
 
 MAX_FAILURE_CHARS: Final = 2000
@@ -26,6 +27,12 @@ DISCARDABLE: Final = (
     " | close again with discard_unpushed {token} (--discard-unpushed on the command line) to delete the worktree"
     " with that work, only if the refusal names no uncommitted changes and that commit is the head of a merged"
     " pull request, or the owner said to drop the work"
+)
+# What a session whose state is "blocked" is doing (D21). The harness documents the state as "waiting on you": a question it asked, a permission or sandbox
+# decision, an error only the owner can clear, or a first prompt it was started without. Read as a hang, it makes a spawner message the session again.
+WAITING: Final = (
+    "waiting on the owner: a question it asked, a permission or sandbox decision, or an error only the owner can clear. "
+    "It is not hung, and a message from a peer cannot answer it: `peek` shows what it last said, and the owner answers it in that session."
 )
 _ANSI: Final = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?)")
 
@@ -54,17 +61,34 @@ def session_row(session: Session) -> dict[str, Any]:
         "kind": session.kind,
         "state": session.state,
         "status": session.status,
+        "waiting": WAITING if session.state == "blocked" else None,
     }
 
 
+def grant_object(grant: Grant) -> dict[str, Any]:
+    return {"scope": list(grant.scope), "by": grant.by, "at": grant.at}
+
+
 def listed_row(listed: Listed) -> dict[str, Any]:
-    """`spawned` is None, never False, when jam has no note: no note means unknown."""
-    spawned = None if listed.record is None else listed.record.spawned
-    return {**session_row(listed.session), "spawned": spawned}
+    """`spawned` is None, never False, when jam has no note: no note means unknown.
+
+    `scope` is what the session is allowed as far as jam knows (D21): the scope its
+    spawner gave together with every grant, null when jam holds neither, and the
+    empty list for a scope that allows nothing. `grants` is null without a note.
+    """
+    record = listed.record
+    spawned = None if record is None else record.spawned
+    allowed = None if record is None or record.allowed is None else list(record.allowed)
+    grants = None if record is None else [grant_object(grant) for grant in record.grants]
+    return {**session_row(listed.session), "spawned": spawned, "scope": allowed, "grants": grants}
 
 
 def spawn_object(result: SpawnResult) -> dict[str, Any]:
     return {"id": result.spawned.id, "name": result.spawned.name, "problem": result.problem}
+
+
+def granted_object(granted: Granted) -> dict[str, Any]:
+    return {"id": granted.id, "granted": list(granted.scope), "scope": list(granted.allowed)}
 
 
 def listing_object(listing: Listing) -> dict[str, Any]:
@@ -98,6 +122,7 @@ _OBJECTS: Final = {
     Peeked: peeked_object,
     Stopped: stopped_object,
     Closed: closed_object,
+    Granted: granted_object,
     Identity: identity_object,
 }
 

@@ -34,6 +34,7 @@ from typing import Any, Final
 
 from .errors import InvalidRequest, RegistryError
 from .files import real_directory
+from .scope import SCOPES, combined
 from .session import is_id
 
 SESSIONS_DIR: Final = "sessions-v1"
@@ -41,20 +42,90 @@ LOCK_NAME: Final = "sessions-v1.lock"
 STALE_AFTER: Final = 30 * 24 * 3600.0
 DEFAULT_LOCK_TIMEOUT: Final = 0.5
 MAX_BYTES: Final = 64 * 1024
+MAX_GRANTS: Final = 32  # the grants one note lists; a note is bounded by MAX_BYTES and a grant is under 150 bytes
 _POLL_SECONDS: Final = 0.01
+
+
+@dataclass(frozen=True)
+class Grant:
+    """A widening of a session's scope, made later through `grant` (D21): what it allowed, the short id of the session that made it, and when (epoch seconds)."""
+
+    scope: tuple[str, ...]
+    by: str | None
+    at: int | None
 
 
 @dataclass(frozen=True)
 class Record:
     spawned: bool = False
+    scope: tuple[str, ...] | None = None  # what the spawner gave at spawn; None when it gave none, which is not the same as the empty scope
+    grants: tuple[Grant, ...] = ()
 
     @classmethod
     def from_json(cls, raw: dict[str, Any]) -> Record:
-        return cls(spawned=raw.get("spawned") is True)
+        return cls(spawned=raw.get("spawned") is True, scope=_scope_of(raw.get("scope")), grants=_grants_of(raw.get("grants")))
+
+    @property
+    def allowed(self) -> tuple[str, ...] | None:
+        """What the session may do as far as jam knows: the scope given at spawn together with every grant. None when jam holds neither."""
+        if self.scope is None and not self.grants:
+            return None
+        return combined(self.scope or (), *(grant.scope for grant in self.grants))
+
+
+def _scope_of(value: object) -> tuple[str, ...] | None:
+    """The scope a stored list names, or None for anything that is not a list of distinct words of the vocabulary: a damaged field never widens anything."""
+    ok = isinstance(value, list) and len(set(map(str, value))) == len(value) and all(isinstance(word, str) and word in SCOPES for word in value)
+    return combined(tuple(value)) if ok else None
+
+
+def _grants_of(value: object) -> tuple[Grant, ...]:
+    entries = (_grant_of(entry) for entry in value[-MAX_GRANTS:]) if isinstance(value, list) else ()
+    return tuple(grant for grant in entries if grant is not None)
+
+
+def _grant_of(entry: object) -> Grant | None:
+    scope = _scope_of(entry.get("scope")) if isinstance(entry, dict) else None
+    if not scope:
+        return None
+    by, at = entry.get("by"), entry.get("at")
+    return Grant(scope, by if is_id(by) else None, at if isinstance(at, int) and not isinstance(at, bool) else None)
 
 
 def spawned_marked(raw: dict[str, Any]) -> dict[str, Any]:
     return {**raw, "spawned": True}
+
+
+def spawn_noted(scope: tuple[str, ...] | None) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    """The change that notes a spawn: `spawned`, and the scope given with it, written as an empty list when it is empty.
+
+    A note left under the same short id by an earlier session loses its scope and grants, so a new session
+    never inherits what was allowed to another; without a scope none is noted (D21).
+    """
+    fresh = {} if scope is None else {"scope": list(scope)}
+    return lambda raw: {**{key: value for key, value in raw.items() if key not in ("scope", "grants")}, "spawned": True, **fresh}
+
+
+def grant_added(scope: tuple[str, ...], by: str | None, at: int) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    """The change that appends a grant and keeps the newest `MAX_GRANTS` as entries.
+
+    What an older grant allowed is folded into the note's scope instead of being forgotten, so the
+    scope a note allows never shrinks when a grant is pushed out of the list.
+    """
+
+    def change(raw: dict[str, Any]) -> dict[str, Any]:
+        entries = [*_listed(raw.get("grants")), {"scope": list(scope), "by": by, "at": at}]
+        kept, folded = entries[-MAX_GRANTS:], entries[:-MAX_GRANTS]
+        if not folded:
+            return {**raw, "grants": kept}
+        base = combined(_scope_of(raw.get("scope")) or (), *(_scope_of(entry.get("scope")) or () for entry in folded if isinstance(entry, dict)))
+        return {**raw, "scope": list(base), "grants": kept}
+
+    return change
+
+
+def _listed(value: object) -> list[Any]:
+    return list(value) if isinstance(value, list) else []
 
 
 def encoded(raw: dict[str, Any]) -> bytes:

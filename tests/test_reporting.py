@@ -7,8 +7,8 @@ import unittest
 
 import support  # noqa: F401  (puts src/ on sys.path)
 from jam.errors import HarnessError, InvalidRequest, RegistryError, UnparseableOutput, WorkspaceNotTrusted
-from jam.registry import Record
-from jam.service import Listed, Listing, SpawnResult
+from jam.registry import Grant, Record
+from jam.service import Granted, Listed, Listing, SpawnResult
 from jam.session import Peeked, Session, Spawned, Turn
 
 from test_operations import HINT, SESSION_ID, identity, lazy
@@ -58,13 +58,13 @@ class RenderedTest(unittest.TestCase):
         self.assertEqual(list(found), ["sessions", "problem"])
         self.assertIsNone(found["problem"])
         self.assertEqual([row["spawned"] for row in found["sessions"]], [None, True, False])
-        self.assertEqual(list(found["sessions"][0]), ["id", "session_id", "name", "cwd", "kind", "state", "status", "spawned"])
+        self.assertEqual(list(found["sessions"][0]), ["id", "session_id", "name", "cwd", "kind", "state", "status", "waiting", "spawned", "scope", "grants"])
         self.assertEqual([row["status"] for row in found["sessions"]], ["busy", None, None])
 
     def test_a_foreground_row_renders_null_id_and_state_with_the_rest_as_reported(self):
         found = json.loads(reporting.rendered(Listing((Listed(foreground(), None),), None)))
         (row,) = found["sessions"]
-        self.assertEqual(list(row), ["id", "session_id", "name", "cwd", "kind", "state", "status", "spawned"])
+        self.assertEqual(list(row), ["id", "session_id", "name", "cwd", "kind", "state", "status", "waiting", "spawned", "scope", "grants"])
         self.assertEqual((row["id"], row["state"], row["spawned"]), (None, None, None))
         self.assertEqual((row["session_id"], row["name"], row["kind"], row["status"]), (FOREGROUND_SESSION_ID, "owner-terminal", "interactive", "idle"))
 
@@ -76,6 +76,48 @@ class RenderedTest(unittest.TestCase):
         self.assertEqual(json.loads(reporting.rendered(identity())), {"session_id": SESSION_ID, "id": "aaaa1111"})
         self.assertEqual(list(json.loads(reporting.rendered(identity()))), ["session_id", "id"])
         self.assertIsNone(json.loads(reporting.rendered(identity(short=None)))["id"])
+
+
+class ScopeAndWaitingTest(unittest.TestCase):
+    """What a row says about authorization and about waiting (D21)."""
+
+    def row(self, record, **fields):
+        return json.loads(reporting.rendered(Listing((Listed(session("aaaa1111", **fields), record),), None)))["sessions"][0]
+
+    def test_a_row_without_a_note_has_no_scope_and_no_grants(self):
+        row = self.row(None)
+        self.assertEqual((row["scope"], row["grants"]), (None, None))
+
+    def test_a_note_without_a_scope_says_null_and_an_empty_list_of_grants(self):
+        row = self.row(Record(spawned=True))
+        self.assertEqual((row["scope"], row["grants"]), (None, []))
+
+    def test_the_empty_scope_is_an_empty_list_which_is_not_null(self):
+        self.assertEqual(self.row(Record(spawned=True, scope=()))["scope"], [])
+
+    def test_the_scope_is_what_the_spawner_gave_plus_every_grant_and_each_grant_is_shown(self):
+        record = Record(spawned=True, scope=("push",), grants=(Grant(("merge",), "bbbb2222", 1800000000),))
+        row = self.row(record)
+        self.assertEqual(row["scope"], ["push", "merge"])
+        self.assertEqual(row["grants"], [{"scope": ["merge"], "by": "bbbb2222", "at": 1800000000}])
+
+    def test_a_blocked_row_says_it_waits_on_the_owner_and_is_not_hung(self):
+        blocked = Session(id="aaaa1111", session_id="aaaa1111-full", name="n", cwd="/w", kind="background", state="blocked", status="idle")
+        said = json.loads(reporting.rendered(blocked))["waiting"]
+        self.assertTrue(said.startswith("waiting on the owner: "))
+        self.assertIn("It is not hung", said)
+        self.assertIn("a message from a peer cannot answer it", said)
+
+    def test_no_other_state_is_called_waiting(self):
+        for state in ("working", "done", "stopped", "failed", "resumable", "", None, "Blocked"):
+            with self.subTest(state=state):
+                row = Session(id="aaaa1111", session_id="aaaa1111-full", name="n", cwd="/w", kind="background", state=state)
+                self.assertIsNone(json.loads(reporting.rendered(row))["waiting"])
+
+    def test_a_grant_result_names_the_session_what_was_granted_and_what_is_allowed_now(self):
+        found = json.loads(reporting.rendered(Granted("bbbb2222", ("merge",), ("push", "merge"))))
+        self.assertEqual(found, {"id": "bbbb2222", "granted": ["merge"], "scope": ["push", "merge"]})
+        self.assertEqual(list(found), ["id", "granted", "scope"])
 
 
 class FailureMappingTest(unittest.TestCase):
@@ -190,7 +232,7 @@ class PeekedObjectTest(unittest.TestCase):
     def test_a_peek_is_the_row_followed_by_its_turns_and_the_problem(self):
         turns = (Turn("peer", "report", "done", ("Bash", "Edit"), "2026-11-09T10:00:00.000Z"), Turn(None, None, "still going", (), None))
         found = json.loads(reporting.rendered(Peeked(self.ROW, turns)))
-        self.assertEqual(list(found), ["id", "session_id", "name", "cwd", "kind", "state", "status", "turns", "problem"])
+        self.assertEqual(list(found), ["id", "session_id", "name", "cwd", "kind", "state", "status", "waiting", "turns", "problem"])
         self.assertEqual(
             found["turns"],
             [
